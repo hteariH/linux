@@ -377,4 +377,111 @@ TEST(dispatch_range)
 	SYSCALL_DISPATCH_OFF(glob_sel);
 }
 
+#ifdef __x86_64__
+#ifndef PR_SYS_DISPATCH_SET_HANDLER
+# define PR_SYS_DISPATCH_SET_HANDLER	3
+#endif
+
+/*
+ * Entered with the return address in RCX and the flags in R11, all other
+ * registers as they were at the syscall instruction. Count and return
+ * 0xff00 + the syscall number.
+ */
+extern char sud_handler[];
+unsigned long sud_handler_hits;
+asm(".pushsection .text\n"
+    "sud_handler:\n"
+    "	incq	sud_handler_hits(%rip)\n"
+    "	addq	$0xff00, %rax\n"
+    "	pushq	%r11\n"
+    "	popfq\n"
+    "	jmpq	*%rcx\n"
+    ".popsection\n");
+
+static unsigned long raw_syscall(unsigned long nr, unsigned long *rdx,
+				 unsigned long *flags)
+{
+	register unsigned long r10 asm("r10") = 0x10;
+	register unsigned long r8 asm("r8") = 0x8;
+	unsigned long ret = nr, r11;
+
+	/* Skip the red zone, the handler uses the stack */
+	asm volatile("leaq -128(%%rsp), %%rsp\n\t"
+		     "stc\n\t"
+		     "syscall\n\t"
+		     "movq %%r11, %[r11]\n\t"
+		     "pushfq\n\t"
+		     "popq %[flags]\n\t"
+		     "leaq 128(%%rsp), %%rsp"
+		     : "+a" (ret), "+d" (*rdx), "+r" (r10), "+r" (r8),
+		       [flags] "=&r" (*flags), [r11] "=&r" (r11)
+		     : : "rcx", "r11", "memory", "cc");
+	if (r10 != 0x10 || r8 != 0x8)
+		return -1UL;
+	return ret;
+}
+
+TEST(handler_bad_param)
+{
+	char sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+
+	/* Dispatch is not enabled */
+	prctl_invalid(_metadata, PR_SYS_DISPATCH_SET_HANDLER,
+		      (unsigned long)sud_handler, 0, 0, EINVAL);
+
+	prctl_valid(_metadata, PR_SYS_DISPATCH_EXCLUSIVE_ON, 0, 0, &sel);
+
+	prctl_invalid(_metadata, PR_SYS_DISPATCH_SET_HANDLER,
+		      (unsigned long)sud_handler, 1, 0, EINVAL);
+	prctl_invalid(_metadata, PR_SYS_DISPATCH_SET_HANDLER,
+		      (unsigned long)sud_handler, 0, &sel, EINVAL);
+	prctl_invalid(_metadata, PR_SYS_DISPATCH_SET_HANDLER, -1L, 0, 0, EFAULT);
+
+	prctl_valid(_metadata, PR_SYS_DISPATCH_SET_HANDLER,
+		    (unsigned long)sud_handler, 0, 0);
+	prctl_valid(_metadata, PR_SYS_DISPATCH_SET_HANDLER, 0, 0, 0);
+}
+
+TEST(handler_dispatch)
+{
+	unsigned long nrs[] = { MAGIC_SYSCALL_1, __NR_getpid, 0xffffffffUL,
+				-1UL, -512UL /* -ERESTARTSYS */ };
+	unsigned long rdx, flags, ret;
+	int i;
+
+	glob_sel = SYSCALL_DISPATCH_FILTER_ALLOW;
+	nr_syscalls_emulated = 0;
+	ASSERT_EQ(0, setup_sigsys_handler());
+	prctl_valid(_metadata, PR_SYS_DISPATCH_EXCLUSIVE_ON, 0, 0, &glob_sel);
+	prctl_valid(_metadata, PR_SYS_DISPATCH_SET_HANDLER,
+		    (unsigned long)sud_handler, 0, 0);
+
+	for (i = 0; i < ARRAY_SIZE(nrs); i++) {
+		rdx = 0xd;
+		sud_handler_hits = 0;
+		SYSCALL_DISPATCH_ON(glob_sel);
+		ret = raw_syscall(nrs[i], &rdx, &flags);
+		SYSCALL_DISPATCH_OFF(glob_sel);
+		EXPECT_EQ(nrs[i] + 0xff00, ret);
+		EXPECT_EQ(1, sud_handler_hits);
+		EXPECT_EQ(0xd, rdx);
+		EXPECT_EQ(1, flags & 1);
+	}
+	EXPECT_EQ(0, nr_syscalls_emulated);
+
+	/* The selector still allows native syscalls */
+	sud_handler_hits = 0;
+	EXPECT_EQ(getpid(), raw_syscall(__NR_getpid, &rdx, &flags));
+	EXPECT_EQ(0, sud_handler_hits);
+
+	/* Enabling dispatch again goes back to SIGSYS */
+	prctl_valid(_metadata, PR_SYS_DISPATCH_EXCLUSIVE_ON, 0, 0, &glob_sel);
+	SYSCALL_DISPATCH_ON(glob_sel);
+	raw_syscall(MAGIC_SYSCALL_1, &rdx, &flags);
+	SYSCALL_DISPATCH_OFF(glob_sel);
+	EXPECT_EQ(0, sud_handler_hits);
+	EXPECT_EQ(1, nr_syscalls_emulated);
+}
+#endif /* __x86_64__ */
+
 TEST_HARNESS_MAIN
