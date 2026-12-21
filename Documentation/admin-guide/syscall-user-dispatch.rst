@@ -32,9 +32,9 @@ personality, and the application simply modifies that variable to
 configure the mechanism.
 
 There is a relatively high cost associated with handling signals on most
-architectures, like x86, but at least for Wine, syscalls issued by
-native Windows code are currently not known to be a performance problem,
-since they are quite rare, at least for modern gaming applications.
+architectures, like x86.  Syscalls issued by native Windows code are rare in
+most applications, but some games issue tens of thousands of them per second.
+See `Direct handler`_ for a way to avoid the signal.
 
 Since this mechanism is designed to capture syscalls issued by
 non-native applications, it must function on syscalls whose invocation
@@ -77,6 +77,36 @@ region, that provides a quick way to enable disable syscall redirection
 thread-wide, without the need to invoke the kernel directly.  selector
 can be set to SYSCALL_DISPATCH_FILTER_ALLOW or SYSCALL_DISPATCH_FILTER_BLOCK.
 Any other value should terminate the program with a SIGSYS.
+
+Direct handler
+--------------
+
+On x86-64, the cost of the signal can be avoided by registering a handler
+once dispatch is enabled for the thread:
+
+  prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_SET_HANDLER, <handler>, 0, 0)
+
+Instead of raising SIGSYS, a dispatched syscall then resumes execution at
+<handler>, with:
+
+* RCX set to the address of the instruction following the syscall,
+* R11 set to RFLAGS,
+* all other registers, including RAX and RSP, unchanged.
+
+RCX and R11 are clobbered by the SYSCALL instruction anyway, so no user state
+is lost and the kernel does not write to user memory.  The signal mask and the
+alternate signal stack are not involved.  The handler runs on the stack of the
+intercepted code and is responsible for not corrupting it.
+
+The selector is not modified.  The handler must set it to
+SYSCALL_DISPATCH_FILTER_ALLOW, or be in a region that is not dispatched, before
+executing syscalls of its own.
+
+SIGSYS is still raised for syscalls that were not issued with the 64-bit SYSCALL
+instruction, and when RFLAGS.TF is set, so a SIGSYS handler is still required.
+
+A <handler> of 0 goes back to SIGSYS, as does any other successful
+PR_SET_SYSCALL_USER_DISPATCH operation.
 
 Additionally, a tasks syscall user dispatch configuration can be peeked
 and poked via the PTRACE_(GET|SET)_SYSCALL_USER_DISPATCH_CONFIG ptrace
