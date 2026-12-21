@@ -33,6 +33,34 @@ static void trigger_sigsys(struct pt_regs *regs)
 	force_sig_info(&info);
 }
 
+/*
+ * Resume user space at the registered handler instead of raising SIGSYS.
+ *
+ * SYSCALL already clobbers RCX and R11 with the return address and the flags,
+ * so the handler gets everything it needs in registers and no user memory is
+ * touched. Other entry points do not have that property: use the signal there.
+ */
+static bool redirect_to_handler(struct pt_regs *regs, unsigned long handler)
+{
+#ifdef CONFIG_X86_64
+	if (!handler || !user_64bit_mode(regs) || in_ia32_syscall())
+		return false;
+
+	/* A single-stepping user expects to stop after the syscall insn */
+	if (regs->flags & X86_EFLAGS_TF)
+		return false;
+
+	regs->cx = regs->ip;
+	regs->r11 = regs->flags;
+	regs->ip = handler;
+	/* No syscall was executed, do not let signal delivery restart it */
+	regs->orig_ax = -1;
+	return true;
+#else
+	return false;
+#endif
+}
+
 bool syscall_user_dispatch(struct pt_regs *regs)
 {
 	struct syscall_user_dispatch *sd = &current->syscall_dispatch;
@@ -61,7 +89,8 @@ bool syscall_user_dispatch(struct pt_regs *regs)
 
 	sd->on_dispatch = true;
 	syscall_rollback(current, regs);
-	trigger_sigsys(regs);
+	if (!redirect_to_handler(regs, sd->handler))
+		trigger_sigsys(regs);
 
 	return true;
 }
@@ -71,6 +100,17 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
 					  char __user *selector)
 {
 	switch (mode) {
+	case PR_SYS_DISPATCH_SET_HANDLER:
+		if (len || selector)
+			return -EINVAL;
+		if (!IS_ENABLED(CONFIG_X86_64))
+			return -EOPNOTSUPP;
+		if (!test_task_syscall_work(task, SYSCALL_USER_DISPATCH))
+			return -EINVAL;
+		if (offset >= TASK_SIZE_MAX)
+			return -EFAULT;
+		task->syscall_dispatch.handler = offset;
+		return 0;
 	case PR_SYS_DISPATCH_OFF:
 		if (offset || len || selector)
 			return -EINVAL;
@@ -119,6 +159,7 @@ static int task_set_syscall_user_dispatch(struct task_struct *task, unsigned lon
 	task->syscall_dispatch.selector = selector;
 	task->syscall_dispatch.offset = offset;
 	task->syscall_dispatch.len = len;
+	task->syscall_dispatch.handler = 0;
 	task->syscall_dispatch.on_dispatch = false;
 
 	if (mode != PR_SYS_DISPATCH_OFF)

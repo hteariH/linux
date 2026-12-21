@@ -10,6 +10,7 @@ struct syscall_user_dispatch {
 	char __user	*selector;
 	unsigned long	offset;
 	unsigned long	len;
+	unsigned long	handler;
 	bool		on_dispatch;
 };
 

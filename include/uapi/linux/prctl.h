@@ -271,6 +271,8 @@ struct prctl_mm_map {
 # define PR_SYS_DISPATCH_EXCLUSIVE_ON	1
 /* Enable dispatch for the specified range */
 # define PR_SYS_DISPATCH_INCLUSIVE_ON	2
+/* Resume at this address instead of raising SIGSYS (x86-64 only) */
+# define PR_SYS_DISPATCH_SET_HANDLER	3
 /* Legacy name for backwards compatibility */
 # define PR_SYS_DISPATCH_ON		PR_SYS_DISPATCH_EXCLUSIVE_ON
 /* The control values for the user space selector when dispatch is enabled */
